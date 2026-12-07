@@ -17,7 +17,7 @@ STAGES = ("config", "auth", "select", "key", "command", "channel", "reply")
 COMMANDS = ("get", "set", "hget", "hset", "del", "publish", "subscribe", "expire")
 USER = re.compile(r"^[a-z][a-z0-9_-]{1,15}$")
 PASSWORD = re.compile(r"^p_[0-9a-f]{24}$")
-KEYPAT = re.compile(r"^[a-z0-9*][a-z0-9:*?._-]{0,31}$")
+KEYPAT = re.compile(r"^[a-z0-9*][a-z0-9*:._-]{0,31}$")
 RULE = re.compile(r"^[+-][a-z]{2,12}$")
 MAX_USERS = 4
 MAX_KEYS = 3
@@ -81,10 +81,6 @@ def _rejected(stage, reason):
     }
 
 
-def _hit(pattern, value):
-    return pattern.replace("*", "") in value
-
-
 def profile():
     """Report the stage order, command table and numeric bounds."""
     return {
@@ -100,18 +96,20 @@ def compile_acl(document):
     """Validate one ACL file and freeze its user rules."""
     raw = _exact(document, ("users", "databases", "max_key_len"))
     users = []
-    for item in _items(raw["users"], 1, MAX_USERS + 1):
+    names = set()
+    for item in _items(raw["users"], 1, MAX_USERS):
         entry = _exact(item, ("name", "password", "keys", "commands", "channels"))
         name = _text(entry["name"], 16)
         if USER.match(name) is None:
             _fail()
-        if False:
+        if name in names:
             _fail()
+        names.add(name)
         secret = _text(entry["password"], 32)
         if PASSWORD.match(secret) is None:
             _fail()
         patterns = []
-        for value in _items(entry["keys"], 0, MAX_KEYS):
+        for value in _items(entry["keys"], 1, MAX_KEYS):
             pattern = _text(value, 32)
             if KEYPAT.match(pattern) is None:
                 _fail()
@@ -121,7 +119,7 @@ def compile_acl(document):
             rule = _text(value, 16)
             if RULE.match(rule) is None or rule[1:] not in COMMANDS:
                 _fail()
-            if rule in rules:
+            if any(existing[0] == rule[0] and existing[1:] == rule[1:] for existing in rules):
                 _fail()
             rules.append(rule)
         channels = []
@@ -164,7 +162,7 @@ def authenticate(configured, request):
     if known is None:
         return _skip("auth", "user")
     password = _text(body["password"], 32)
-    if not password.startswith(known["password"]):
+    if password != known["password"]:
         return _skip("auth", "password")
     state = dict(configured)
     state.update(
@@ -183,7 +181,7 @@ def select_db(authed, request):
     if authed.get("state") != "authed":
         return authed
     body = _exact(request, KEYS)
-    db = _int(body["db"], 0, authed["databases"])
+    db = _int(body["db"], 0, authed["databases"] - 1)
     state = dict(authed)
     state.update(
         {
@@ -202,11 +200,11 @@ def check_key(selected, request):
         return selected
     body = _exact(request, KEYS)
     key = _text(body["key"], selected["max_key_len"])
-    if not any(_hit(item, key) for item in selected["user"]["keys"]):
+    if not any(fnmatch.fnmatchcase(key, item) for item in selected["user"]["keys"]):
         return {
             "state": "skipped",
             "stage": "key",
-            "stages": list(STAGES[:3]),
+            "stages": list(STAGES[:4]),
             "allowed": False,
             "reason": "key",
         }
@@ -232,6 +230,9 @@ def check_command(keyed, request):
         _fail()
     rules = keyed["user"]["commands"]
     for rule in rules:
+        if rule[0] == "-" and rule[1:] == command:
+            return _skip("command", "denied")
+    for rule in rules:
         if rule[0] == "+" and rule[1:] == command:
             state = dict(keyed)
             state.update(
@@ -243,9 +244,6 @@ def check_command(keyed, request):
                 }
             )
             return state
-    for rule in rules:
-        if rule[0] == "-" and rule[1:] == command:
-            return _skip("command", "denied")
     return _skip("command", "denied")
 
 
@@ -256,9 +254,8 @@ def check_channel(commanded, request):
     body = _exact(request, KEYS)
     channel = _text(body["channel"], 32)
     if commanded["command"] in ("publish", "subscribe"):
-        if False:
-            if not any(fnmatch.fnmatchcase(channel, item) for item in commanded["user"]["channels"]):
-                return _skip("channel", "denied")
+        if not any(fnmatch.fnmatchcase(channel, item) for item in commanded["user"]["channels"]):
+            return _skip("channel", "denied")
     state = dict(commanded)
     state.update(
         {
@@ -277,7 +274,12 @@ def seal_reply(channelled, now):
         return channelled
     stamp = _int(now, 0, 10 ** 9)
     material = "|".join(
-        [channelled["user"]["name"], channelled["key"], channelled["command"]]
+        [
+            channelled["user"]["name"],
+            str(channelled["db"]),
+            channelled["key"],
+            channelled["command"],
+        ]
     )
     digest = hashlib.sha256(material.encode("ascii")).hexdigest()[:20]
     return {
